@@ -1,0 +1,6 @@
+{
+  "name": "SENGRA TOP-UP",
+  "description": "Premium gaming top-up storefront for Free Fire Diamonds, BGMI UC, PUBG Mobile UC, Mobile Legends Diamonds, and Roblox Robux in INR with Razorpay verification and manual fulfillment.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
