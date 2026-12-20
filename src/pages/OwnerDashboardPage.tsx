@@ -2198,7 +2198,7 @@ export function OwnerDashboardPage({
                 <div className="text-xs text-slate-400 space-y-1.5 leading-relaxed">
                   <p className="font-semibold text-slate-200">Activation Steps:</p>
                   <p>1. Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET in your server environment.</p>
-                  <p>2. In Razorpay Dashboard → Webhooks, point to your domain + /api/webhooks/razorpay and subscribe to payment.captured, payment.failed, and refund.processed.</p>
+                  <p>2. In Razorpay Dashboard → Webhooks, point to your live HTTPS domain + /api/webhooks/razorpay and subscribe to payment.captured, payment.authorized, order.paid, payment.failed, and refund.processed.</p>
                 </div>
               </div>
             </div>

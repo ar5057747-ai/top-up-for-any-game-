@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="SENGRA TOP-UP">
+  <defs>
+    <linearGradient id="sengraGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#07080D"/>
+  <path d="M90 32H48L34 52l22 14 20 12-10 18H36l-8 12h50l16-22-24-15-18-11 10-14h28z" fill="url(#sengraGrad)"/>
+</svg>

@@ -1,6 +1,7 @@
 import { MessageCircle } from 'lucide-react';
 import { buildWhatsAppUrl } from '../lib/format';
 import type { PublicSettings } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface FooterProps {
   settings: PublicSettings | null;
@@ -14,7 +15,7 @@ export function Footer({ settings, onNavigate }: FooterProps) {
   );
 
   return (
-    <footer className="border-t border-white/[0.08] bg-[#06070B] mt-20">
+    <footer className="border-t border-white/[0.08] bg-[#06070B] mt-20 pb-20 md:pb-0">
       <div className="mx-auto max-w-[1280px] px-4 sm:px-6 py-14">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-10 pb-10 border-b border-white/[0.06]">
           <div className="md:col-span-1">
@@ -209,6 +210,7 @@ export function Footer({ settings, onNavigate }: FooterProps) {
                 <MessageCircle className="w-4 h-4 text-emerald-400" />
                 <span>WhatsApp Support</span>
               </a>
+              <PWAInstallButton />
             </div>
             {settings?.support_email && (
               <p className="mt-2.5 text-xs text-slate-500">Email: {settings.support_email}</p>

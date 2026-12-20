@@ -2,7 +2,11 @@ import { WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
+import { MobileBottomNav } from './components/MobileBottomNav';
+import { OfflineBanner } from './components/OfflineBanner';
+import { SplashScreen } from './components/SplashScreen';
 import { apiRequest, setAuthToken } from './lib/api';
+import { initNativeBridge } from './lib/native';
 import { AccountPage } from './pages/AccountPage';
 import { GamePage } from './pages/GamePage';
 import { HomePage } from './pages/HomePage';
@@ -29,11 +33,29 @@ interface BootstrapData {
   settings: PublicSettings;
 }
 
+const SPLASH_SESSION_KEY = 'sengra_splash_shown';
+
 export function App() {
   const [route, setRoute] = useState<string>(() => window.location.pathname + window.location.search);
   const [user, setUser] = useState<User | null>(null);
   const [data, setData] = useState<BootstrapData | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [showSplash, setShowSplash] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(SPLASH_SESSION_KEY) !== '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleSplashFinish = useCallback(() => {
+    setShowSplash(false);
+    try {
+      sessionStorage.setItem(SPLASH_SESSION_KEY, '1');
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -89,6 +111,22 @@ export function App() {
     window.history.pushState({}, '', target);
     setRoute(target);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    initNativeBridge(() => {
+      if (window.location.pathname !== '/') {
+        window.history.back();
+        return true;
+      }
+      return false;
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
   }, []);
 
   const handleAuthSuccess = (token: string, authedUser: User) => {
@@ -200,9 +238,12 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#07080D] text-[#F1F5F9]">
+      {showSplash && <SplashScreen onFinish={handleSplashFinish} />}
       <Header currentPath={pathname} user={user} onNavigate={navigate} />
+      <OfflineBanner onRetry={loadBootstrap} />
       <main className="flex-1">{content}</main>
       <Footer settings={data?.settings || null} onNavigate={navigate} />
+      <MobileBottomNav currentPath={pathname} user={user} onNavigate={navigate} />
     </div>
   );
 }

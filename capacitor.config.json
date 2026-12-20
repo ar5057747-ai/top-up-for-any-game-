@@ -1,0 +1,25 @@
+{
+  "appId": "com.sengratopup.app",
+  "appName": "SENGRA TOP-UP",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 900,
+      "launchAutoHide": true,
+      "launchFadeOutDuration": 280,
+      "backgroundColor": "#07080D",
+      "androidSplashResourceName": "splash",
+      "androidScaleType": "CENTER_CROP",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#07080D",
+      "overlaysWebView": false
+    }
+  }
+}

@@ -22,7 +22,10 @@ import {
   createRazorpayOrder,
   createRazorpayRefund,
   fetchRazorpayPaymentDetails,
+  getRazorpayConfig,
   getRazorpayStatus,
+  isValidRazorpayOrderId,
+  isValidRazorpayPaymentId,
   verifyRazorpayPaymentSignature,
   verifyRazorpayWebhookSignature,
 } from './server/razorpay.ts';
@@ -43,6 +46,31 @@ app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+// Strict optional origin allowlist for split frontend/backend deployments (never wildcard *)
+const configuredOrigins = new Set(
+  [
+    process.env.APP_URL?.trim() || '',
+    ...(process.env.ALLOWED_ORIGINS?.split(',') || []).map((s) => s.trim()),
+  ]
+    .filter(Boolean)
+    .map((url) => url.replace(/\/+$/, ''))
+);
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && configuredOrigins.has(origin.replace(/\/+$/, ''))) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
   next();
 });
 
@@ -85,7 +113,16 @@ app.post(
   express.raw({ type: 'application/json', limit: '256kb' }),
   (req: Request, res: Response) => {
     try {
+      const { webhookSecret } = getRazorpayConfig();
+      if (!webhookSecret) {
+        res.status(503).json({
+          error: 'Razorpay webhook secret is not configured on this server yet.',
+        });
+        return;
+      }
+
       const signature = req.headers['x-razorpay-signature'] as string | undefined;
+      const eventIdHeader = (req.headers['x-razorpay-event-id'] as string | undefined)?.trim();
       const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
 
       if (!verifyRazorpayWebhookSignature(rawBody, signature)) {
@@ -106,6 +143,15 @@ app.post(
               status?: string;
             };
           };
+          order?: {
+            entity?: {
+              id?: string;
+              amount?: number;
+              amount_paid?: number;
+              currency?: string;
+              status?: string;
+            };
+          };
           refund?: {
             entity?: {
               id?: string;
@@ -118,93 +164,181 @@ app.post(
 
       const eventType = event.event || '';
 
-      if (eventType === 'payment.captured') {
-        const entity = event.payload?.payment?.entity;
-        if (entity?.id && entity?.order_id && entity?.currency === 'INR') {
-          const processCapture = db.transaction(() => {
-            const paymentRow = db
-              .prepare('SELECT * FROM payments WHERE gateway_order_id = ?')
-              .get(entity.order_id) as
-              | { id: number; order_id: number; amount_inr: number; status: string }
-              | undefined;
-            if (!paymentRow) return;
-
-            // Verify exact paise match
-            if (entity.amount !== paymentRow.amount_inr * 100) return;
-
-            // Duplicate payment protection
-            const existingByPaymentId = db
-              .prepare('SELECT id FROM payments WHERE gateway_payment_id = ? AND id != ?')
-              .get(entity.id, paymentRow.id);
-            if (existingByPaymentId) return;
-
-            db.prepare(
-              `UPDATE payments
-               SET gateway_payment_id = ?, method = ?, status = 'captured',
-                   verified_via = COALESCE(verified_via, 'webhook'),
-                   raw_event_summary = ?, updated_at = datetime('now')
-               WHERE id = ?`
-            ).run(
-              entity.id,
-              entity.method || null,
-              JSON.stringify({ event: eventType, captured_at: new Date().toISOString() }),
-              paymentRow.id
-            );
-
-            db.prepare(
-              `UPDATE orders
-               SET status = CASE WHEN status IN ('pending', 'payment_pending', 'failed') THEN 'paid' ELSE status END,
-                   updated_at = datetime('now')
-               WHERE id = ?`
-            ).run(paymentRow.order_id);
-          });
-          processCapture();
-        }
-      } else if (eventType === 'payment.failed') {
-        const entity = event.payload?.payment?.entity;
-        if (entity?.order_id) {
-          const processFail = db.transaction(() => {
-            const paymentRow = db
-              .prepare('SELECT * FROM payments WHERE gateway_order_id = ?')
-              .get(entity.order_id) as { id: number; order_id: number; status: string } | undefined;
-            if (!paymentRow || paymentRow.status === 'captured') return;
-
-            db.prepare(
-              `UPDATE payments SET status = 'failed', raw_event_summary = ?, updated_at = datetime('now') WHERE id = ?`
-            ).run(JSON.stringify({ event: eventType }), paymentRow.id);
-
-            db.prepare(
-              `UPDATE orders
-               SET status = CASE WHEN status IN ('pending', 'payment_pending') THEN 'failed' ELSE status END,
-                   updated_at = datetime('now')
-               WHERE id = ?`
-            ).run(paymentRow.order_id);
-          });
-          processFail();
-        }
-      } else if (eventType === 'refund.processed') {
-        const entity = event.payload?.refund?.entity;
-        if (entity?.payment_id && entity?.id) {
-          const processRefund = db.transaction(() => {
-            const paymentRow = db
-              .prepare('SELECT * FROM payments WHERE gateway_payment_id = ?')
-              .get(entity.payment_id) as { id: number; order_id: number } | undefined;
-            if (!paymentRow) return;
-
-            db.prepare(
-              `UPDATE payments
-               SET status = 'refunded', refund_id = ?, refund_amount_inr = ?, updated_at = datetime('now')
-               WHERE id = ?`
-            ).run(entity.id, Math.round((entity.amount || 0) / 100), paymentRow.id);
-
-            db.prepare(
-              `UPDATE orders SET status = 'refunded', updated_at = datetime('now') WHERE id = ?`
-            ).run(paymentRow.order_id);
-          });
-          processRefund();
+      // Replay / duplicate delivery idempotency check via Razorpay event ID
+      if (eventIdHeader && /^[A-Za-z0-9_.-]{4,120}$/.test(eventIdHeader)) {
+        const existingEvent = db
+          .prepare('SELECT event_id FROM webhook_events WHERE event_id = ?')
+          .get(eventIdHeader);
+        if (existingEvent) {
+          res.status(200).json({ received: true, duplicate: true });
+          return;
         }
       }
 
+      const processEventTx = db.transaction(() => {
+        if (eventIdHeader && /^[A-Za-z0-9_.-]{4,120}$/.test(eventIdHeader)) {
+          db.prepare(
+            'INSERT OR IGNORE INTO webhook_events (event_id, event_type) VALUES (?, ?)'
+          ).run(eventIdHeader, eventType.slice(0, 80));
+        }
+
+        const markPaymentVerified = (
+          orderId: string,
+          paymentId: string | null,
+          amountPaise: number | undefined,
+          currency: string | undefined,
+          method: string | null,
+          nextPaymentStatus: 'authorized' | 'captured'
+        ) => {
+          if (!isValidRazorpayOrderId(orderId) || currency !== 'INR') return;
+          if (paymentId && !isValidRazorpayPaymentId(paymentId)) return;
+
+          const paymentRow = db
+            .prepare('SELECT * FROM payments WHERE gateway_order_id = ?')
+            .get(orderId) as
+            | {
+                id: number;
+                order_id: number;
+                amount_inr: number;
+                status: string;
+                gateway_payment_id: string | null;
+              }
+            | undefined;
+          if (!paymentRow) return;
+
+          // Never modify refunded payments via late payment webhooks
+          if (paymentRow.status === 'refunded') return;
+
+          // Verify exact paise match
+          if (amountPaise !== paymentRow.amount_inr * 100) return;
+
+          // Duplicate payment protection across all orders
+          if (paymentId) {
+            const existingByPaymentId = db
+              .prepare('SELECT id FROM payments WHERE gateway_payment_id = ? AND id != ?')
+              .get(paymentId, paymentRow.id);
+            if (existingByPaymentId) return;
+          }
+
+          // Never downgrade a captured payment back to authorized
+          const resolvedStatus =
+            paymentRow.status === 'captured' ? 'captured' : nextPaymentStatus;
+
+          db.prepare(
+            `UPDATE payments
+             SET gateway_payment_id = COALESCE(?, gateway_payment_id),
+                 method = COALESCE(?, method),
+                 status = ?,
+                 verified_via = COALESCE(verified_via, 'webhook'),
+                 raw_event_summary = ?,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(
+            paymentId,
+            method,
+            resolvedStatus,
+            JSON.stringify({ event: eventType, recorded_at: new Date().toISOString() }),
+            paymentRow.id
+          );
+
+          db.prepare(
+            `UPDATE orders
+             SET status = CASE WHEN status IN ('pending', 'payment_pending', 'failed') THEN 'paid' ELSE status END,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(paymentRow.order_id);
+        };
+
+        if (eventType === 'payment.captured') {
+          const entity = event.payload?.payment?.entity;
+          if (entity?.id && entity?.order_id) {
+            markPaymentVerified(
+              entity.order_id,
+              entity.id,
+              entity.amount,
+              entity.currency,
+              entity.method || null,
+              'captured'
+            );
+          }
+        } else if (eventType === 'payment.authorized') {
+          const entity = event.payload?.payment?.entity;
+          if (entity?.id && entity?.order_id) {
+            markPaymentVerified(
+              entity.order_id,
+              entity.id,
+              entity.amount,
+              entity.currency,
+              entity.method || null,
+              'authorized'
+            );
+          }
+        } else if (eventType === 'order.paid') {
+          const paymentEntity = event.payload?.payment?.entity;
+          const orderEntity = event.payload?.order?.entity;
+          const orderId = orderEntity?.id || paymentEntity?.order_id;
+          if (orderId) {
+            markPaymentVerified(
+              orderId,
+              paymentEntity?.id || null,
+              paymentEntity?.amount ?? orderEntity?.amount_paid ?? orderEntity?.amount,
+              paymentEntity?.currency || orderEntity?.currency,
+              paymentEntity?.method || null,
+              'captured'
+            );
+          }
+        } else if (eventType === 'payment.failed') {
+          const entity = event.payload?.payment?.entity;
+          if (entity?.order_id && isValidRazorpayOrderId(entity.order_id)) {
+            const paymentRow = db
+              .prepare('SELECT * FROM payments WHERE gateway_order_id = ?')
+              .get(entity.order_id) as { id: number; order_id: number; status: string } | undefined;
+            if (
+              paymentRow &&
+              paymentRow.status !== 'captured' &&
+              paymentRow.status !== 'refunded'
+            ) {
+              db.prepare(
+                `UPDATE payments SET status = 'failed', raw_event_summary = ?, updated_at = datetime('now') WHERE id = ?`
+              ).run(JSON.stringify({ event: eventType, recorded_at: new Date().toISOString() }), paymentRow.id);
+
+              db.prepare(
+                `UPDATE orders
+                 SET status = CASE WHEN status IN ('pending', 'payment_pending') THEN 'failed' ELSE status END,
+                     updated_at = datetime('now')
+                 WHERE id = ?`
+              ).run(paymentRow.order_id);
+            }
+          }
+        } else if (eventType === 'refund.processed') {
+          const entity = event.payload?.refund?.entity;
+          if (entity?.payment_id && entity?.id && isValidRazorpayPaymentId(entity.payment_id)) {
+            const paymentRow = db
+              .prepare('SELECT * FROM payments WHERE gateway_payment_id = ?')
+              .get(entity.payment_id) as { id: number; order_id: number; amount_inr: number } | undefined;
+            if (paymentRow) {
+              const refundInr = Math.round((entity.amount || 0) / 100);
+              db.prepare(
+                `UPDATE payments
+                 SET status = 'refunded', refund_id = ?, refund_amount_inr = ?,
+                     raw_event_summary = ?, updated_at = datetime('now')
+                 WHERE id = ?`
+              ).run(
+                entity.id,
+                refundInr > 0 ? refundInr : paymentRow.amount_inr,
+                JSON.stringify({ event: eventType, recorded_at: new Date().toISOString() }),
+                paymentRow.id
+              );
+
+              db.prepare(
+                `UPDATE orders SET status = 'refunded', updated_at = datetime('now') WHERE id = ?`
+              ).run(paymentRow.order_id);
+            }
+          }
+        }
+      });
+
+      processEventTx();
       res.status(200).json({ received: true });
     } catch (err) {
       console.error('Webhook processing error:', err);
@@ -1165,6 +1299,18 @@ app.get('/api/orders/track', attachOptionalAuth, (req, res) => {
   });
 });
 
+// Public non-secret Razorpay readiness status (never exposes secret keys)
+app.get('/api/payments/razorpay/status', (_req, res) => {
+  const status = getRazorpayStatus();
+  res.json({
+    configured: status.configured,
+    mode: status.mode,
+    webhook_configured: status.webhookConfigured,
+    key_id_public: status.keyIdPublic,
+    webhook_path: '/api/webhooks/razorpay',
+  });
+});
+
 // Create Razorpay gateway order for an existing unpaid order
 const createRazorpayPaymentSchema = z.object({
   order_number: z.string().trim().min(5).max(40),
@@ -1296,10 +1442,7 @@ app.post('/api/payments/razorpay/create-order', orderLimiter, attachOptionalAuth
   } catch (err) {
     console.error('Razorpay order error:', err);
     res.status(502).json({
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Unable to reach Razorpay gateway. Please check gateway credentials.',
+      error: 'Unable to reach Razorpay payment gateway right now. Please try again in a moment.',
     });
   }
 });
@@ -1307,15 +1450,26 @@ app.post('/api/payments/razorpay/create-order', orderLimiter, attachOptionalAuth
 // Server-side Razorpay payment verification (NEVER trusts client-only success)
 const verifyRazorpaySchema = z.object({
   order_number: z.string().trim().min(5).max(40),
-  razorpay_order_id: z.string().trim().min(5).max(80),
-  razorpay_payment_id: z.string().trim().min(5).max(80),
-  razorpay_signature: z.string().trim().min(16).max(200),
+  razorpay_order_id: z
+    .string()
+    .trim()
+    .regex(/^order_[A-Za-z0-9]+$/, 'Invalid Razorpay order ID format.'),
+  razorpay_payment_id: z
+    .string()
+    .trim()
+    .regex(/^pay_[A-Za-z0-9]+$/, 'Invalid Razorpay payment ID format.'),
+  razorpay_signature: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{64}$/i, 'Invalid Razorpay signature format.'),
 });
 
 app.post('/api/payments/razorpay/verify', orderLimiter, async (req, res) => {
   const parsed = verifyRazorpaySchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Missing required payment verification parameters.' });
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Missing required payment verification parameters.',
+    });
     return;
   }
 
@@ -1354,6 +1508,32 @@ app.post('/api/payments/razorpay/verify', orderLimiter, async (req, res) => {
     return;
   }
 
+  if (paymentRow.status === 'refunded' || order.status === 'refunded') {
+    res.status(409).json({ error: 'This order has already been refunded.' });
+    return;
+  }
+
+  // Idempotent return if this exact payment was already verified & captured
+  const selectVerifiedOrder = () =>
+    db
+      .prepare(
+        `SELECT id, order_number, game_id, product_id, game_name, product_name,
+                currency_amount, player_id, server_zone, customer_email,
+                subtotal_inr, discount_code, discount_amount_inr, total_inr,
+                status, fulfillment_mode, fulfillment_note, created_at, updated_at
+         FROM orders WHERE id = ?`
+      )
+      .get(order.id);
+
+  if (paymentRow.status === 'captured' && paymentRow.gateway_payment_id === razorpay_payment_id) {
+    res.json({
+      verified: true,
+      order: selectVerifiedOrder(),
+      message: 'Payment already verified with Razorpay. Your order is queued for manual fulfillment.',
+    });
+    return;
+  }
+
   // 3. Duplicate payment ID protection across all orders
   const duplicatePayment = db
     .prepare('SELECT id FROM payments WHERE gateway_payment_id = ? AND id != ?')
@@ -1380,16 +1560,23 @@ app.post('/api/payments/razorpay/verify', orderLimiter, async (req, res) => {
     }
 
     const finalizeTx = db.transaction(() => {
+      const nextStatus =
+        paymentRow.status === 'captured'
+          ? 'captured'
+          : rzpPayment.status === 'captured'
+            ? 'captured'
+            : 'authorized';
+
       db.prepare(
         `UPDATE payments
          SET gateway_payment_id = ?, gateway_signature = ?, method = ?,
              status = ?, verified_via = 'signature', updated_at = datetime('now')
-         WHERE id = ?`
+         WHERE id = ? AND status != 'refunded'`
       ).run(
         razorpay_payment_id,
         razorpay_signature,
         rzpPayment.method || null,
-        rzpPayment.status === 'captured' ? 'captured' : 'authorized',
+        nextStatus,
         paymentRow.id
       );
 
@@ -1402,10 +1589,9 @@ app.post('/api/payments/razorpay/verify', orderLimiter, async (req, res) => {
     });
     finalizeTx();
 
-    const updatedOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
     res.json({
       verified: true,
-      order: updatedOrder,
+      order: selectVerifiedOrder(),
       message: 'Payment verified with Razorpay. Your order is now queued for manual fulfillment.',
     });
   } catch (err) {
@@ -2357,6 +2543,52 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    if (process.env.DISABLE_HMR === 'true') {
+      app.get('/@vite/client', (_req, res) => {
+        res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  }
+  style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+    data: {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -2366,8 +2598,18 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SENGRA TOP-UP server running on http://localhost:${PORT} (0.0.0.0:${PORT})`);
+  const server = app.listen(PORT, () => {
+    console.log(`SENGRA TOP-UP server running on http://localhost:${PORT}`);
+  });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL') {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`SENGRA TOP-UP server running on http://localhost:${PORT} (0.0.0.0:${PORT})`);
+      });
+      return;
+    }
+    console.error('Server listen error:', err);
+    process.exit(1);
   });
 
   const shutdown = () => {

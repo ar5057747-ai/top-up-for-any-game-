@@ -1,5 +1,8 @@
 import crypto from 'crypto';
 
+const RAZORPAY_API_BASE = 'https://api.razorpay.com/v1';
+const RAZORPAY_TIMEOUT_MS = 15000;
+
 export interface RazorpayGatewayStatus {
   configured: boolean;
   mode: 'live' | 'test' | 'unconfigured';
@@ -37,13 +40,40 @@ function getBasicAuthHeader(): string {
   return `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
 }
 
+export function isValidRazorpayOrderId(orderId: string): boolean {
+  return /^order_[A-Za-z0-9]+$/.test(orderId);
+}
+
+export function isValidRazorpayPaymentId(paymentId: string): boolean {
+  return /^pay_[A-Za-z0-9]+$/.test(paymentId);
+}
+
+function timingSafeHexEqual(expectedHex: string, providedHex: string): boolean {
+  const normalizedExpected = expectedHex.toLowerCase();
+  const normalizedProvided = providedHex.trim().toLowerCase();
+  if (!/^[a-f0-9]+$/.test(normalizedProvided)) {
+    return false;
+  }
+  const expectedBuf = Buffer.from(normalizedExpected, 'utf8');
+  const providedBuf = Buffer.from(normalizedProvided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
 export async function createRazorpayOrder(params: {
   amountInr: number;
   receipt: string;
   notes: Record<string, string>;
 }): Promise<{ id: string; amount: number; currency: string; status: string }> {
-  const response = await fetch('https://api.razorpay.com/v1/orders', {
+  if (!Number.isFinite(params.amountInr) || params.amountInr < 1) {
+    throw new Error('Order amount must be at least 1 INR.');
+  }
+
+  const response = await fetch(`${RAZORPAY_API_BASE}/orders`, {
     method: 'POST',
+    signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
     headers: {
       Authorization: getBasicAuthHeader(),
       'Content-Type': 'application/json',
@@ -51,7 +81,7 @@ export async function createRazorpayOrder(params: {
     body: JSON.stringify({
       amount: Math.round(params.amountInr * 100),
       currency: 'INR',
-      receipt: params.receipt,
+      receipt: params.receipt.slice(0, 40),
       payment_capture: 1,
       notes: params.notes,
     }),
@@ -59,7 +89,8 @@ export async function createRazorpayOrder(params: {
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new Error(`Razorpay order creation failed (${response.status}): ${errText.slice(0, 200)}`);
+    console.error(`Razorpay order creation failed (${response.status}):`, errText.slice(0, 300));
+    throw new Error(`Unable to create Razorpay payment order (status ${response.status}).`);
   }
 
   return (await response.json()) as {
@@ -77,18 +108,19 @@ export function verifyRazorpayPaymentSignature(params: {
 }): boolean {
   const { keySecret } = getRazorpayConfig();
   if (!keySecret) return false;
+  if (
+    !isValidRazorpayOrderId(params.razorpayOrderId) ||
+    !isValidRazorpayPaymentId(params.razorpayPaymentId)
+  ) {
+    return false;
+  }
 
   const expected = crypto
     .createHmac('sha256', keySecret)
     .update(`${params.razorpayOrderId}|${params.razorpayPaymentId}`)
     .digest('hex');
 
-  const expectedBuf = Buffer.from(expected, 'utf8');
-  const providedBuf = Buffer.from(params.razorpaySignature.trim(), 'utf8');
-  if (expectedBuf.length !== providedBuf.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  return timingSafeHexEqual(expected, params.razorpaySignature);
 }
 
 export function verifyRazorpayWebhookSignature(
@@ -96,15 +128,10 @@ export function verifyRazorpayWebhookSignature(
   signatureHeader: string | undefined
 ): boolean {
   const { webhookSecret } = getRazorpayConfig();
-  if (!webhookSecret || !signatureHeader) return false;
+  if (!webhookSecret || !signatureHeader || rawBody.length === 0) return false;
 
   const expected = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
-  const expectedBuf = Buffer.from(expected, 'utf8');
-  const providedBuf = Buffer.from(signatureHeader.trim(), 'utf8');
-  if (expectedBuf.length !== providedBuf.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  return timingSafeHexEqual(expected, signatureHeader);
 }
 
 export async function fetchRazorpayPaymentDetails(paymentId: string): Promise<{
@@ -115,18 +142,22 @@ export async function fetchRazorpayPaymentDetails(paymentId: string): Promise<{
   currency: string;
   method: string;
 }> {
-  if (!/^pay_[A-Za-z0-9]+$/.test(paymentId)) {
+  if (!isValidRazorpayPaymentId(paymentId)) {
     throw new Error('Invalid Razorpay payment ID format.');
   }
-  const response = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+
+  const response = await fetch(`${RAZORPAY_API_BASE}/payments/${encodeURIComponent(paymentId)}`, {
     method: 'GET',
+    signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
     headers: {
       Authorization: getBasicAuthHeader(),
     },
   });
 
   if (!response.ok) {
-    throw new Error(`Failed to verify payment with Razorpay (${response.status}).`);
+    const errText = await response.text().catch(() => '');
+    console.error(`Razorpay payment fetch failed (${response.status}):`, errText.slice(0, 300));
+    throw new Error(`Failed to verify payment with Razorpay (status ${response.status}).`);
   }
 
   return (await response.json()) as {
@@ -144,13 +175,18 @@ export async function createRazorpayRefund(params: {
   amountInr: number;
   reason: string;
 }): Promise<{ id: string; amount: number; status: string }> {
-  if (!/^pay_[A-Za-z0-9]+$/.test(params.paymentId)) {
+  if (!isValidRazorpayPaymentId(params.paymentId)) {
     throw new Error('Invalid Razorpay payment ID format.');
   }
+  if (!Number.isFinite(params.amountInr) || params.amountInr < 1) {
+    throw new Error('Refund amount must be at least 1 INR.');
+  }
+
   const response = await fetch(
-    `https://api.razorpay.com/v1/payments/${encodeURIComponent(params.paymentId)}/refund`,
+    `${RAZORPAY_API_BASE}/payments/${encodeURIComponent(params.paymentId)}/refund`,
     {
       method: 'POST',
+      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
       headers: {
         Authorization: getBasicAuthHeader(),
         'Content-Type': 'application/json',
@@ -167,7 +203,8 @@ export async function createRazorpayRefund(params: {
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new Error(`Razorpay refund request failed (${response.status}): ${errText.slice(0, 200)}`);
+    console.error(`Razorpay refund request failed (${response.status}):`, errText.slice(0, 300));
+    throw new Error(`Razorpay refund request failed (status ${response.status}).`);
   }
 
   return (await response.json()) as { id: string; amount: number; status: string };

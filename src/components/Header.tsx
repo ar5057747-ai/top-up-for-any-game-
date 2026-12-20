@@ -1,6 +1,7 @@
 import { Menu, X } from 'lucide-react';
 import { useState } from 'react';
 import type { User } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   currentPath: string;
@@ -110,7 +111,7 @@ export function Header({ currentPath, user, onNavigate }: HeaderProps) {
                 {link.label}
               </a>
             ))}
-            <div className="mt-3">
+            <div className="mt-3 space-y-2.5">
               <button
                 type="button"
                 onClick={() => handleLinkClick(user ? (user.role === 'owner' ? '/owner' : '/account') : '/account')}
@@ -118,6 +119,7 @@ export function Header({ currentPath, user, onNavigate }: HeaderProps) {
               >
                 {user ? (user.role === 'owner' ? 'Owner Console' : `Account (${user.name.split(' ')[0]})`) : 'Sign In / Sign Up'}
               </button>
+              <PWAInstallButton variant="block" />
             </div>
           </nav>
         </div>
